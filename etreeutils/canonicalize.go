@@ -1,11 +1,39 @@
 package etreeutils
 
 import (
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/beevik/etree"
 )
+
+// RemoveComments removes all comments which are direct children of el.
+//
+// Removing a child shifts all of its later siblings, so removing comments one at
+// a time from the front is quadratic. Instead detach everything from the end,
+// then add back what we want to keep.
+func RemoveComments(el *etree.Element) {
+	isComment := func(t etree.Token) bool {
+		_, ok := t.(*etree.Comment)
+		return ok
+	}
+
+	first := slices.IndexFunc(el.Child, isComment)
+	if first == -1 {
+		return
+	}
+
+	tail := slices.Clone(el.Child[first:])
+	for i := len(el.Child) - 1; i >= first; i-- {
+		el.RemoveChildAt(i)
+	}
+
+	for _, child := range tail {
+		if !isComment(child) {
+			el.AddChild(child)
+		}
+	}
+}
 
 // TransformExcC14n transforms the passed element into xml-exc-c14n form.
 func TransformExcC14n(el *etree.Element, inclusiveNamespacesPrefixList string, comments bool) error {
@@ -61,7 +89,8 @@ func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNames
 
 	el.Attr = filteredAttrs
 
-	declared = declared.Copy()
+	// The declared context is shared with our parent until we add to it.
+	copied := false
 
 	// Declare all visibly utilized prefixes that are in-scope but haven't
 	// been declared in the canonicalized form yet. These might have been
@@ -82,20 +111,18 @@ func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNames
 			return err
 		}
 
+		if !copied {
+			declared = declared.Copy()
+			copied = true
+		}
+
 		el.Attr = append(el.Attr, declared.declare(prefix, namespace))
 	}
 
-	sort.Sort(SortedAttrs(el.Attr))
+	SortAttrs(el.Attr)
 
 	if !comments {
-		c := 0
-		for c < len(el.Child) {
-			if _, ok := el.Child[c].(*etree.Comment); ok {
-				el.RemoveChildAt(c)
-			} else {
-				c++
-			}
-		}
+		RemoveComments(el)
 	}
 
 	// Transform child elements

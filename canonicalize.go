@@ -1,9 +1,6 @@
 package dsig
 
 import (
-	"maps"
-	"sort"
-
 	"github.com/beevik/etree"
 	"github.com/russellhaering/goxmldsig/etreeutils"
 )
@@ -160,59 +157,69 @@ const nsSpace = "xmlns"
 // TODO(russell_h): This is very similar to excCanonicalPrep - perhaps they should
 // be unified into one parameterized function?
 func canonicalPrep(el *etree.Element, strip bool, comments bool) *etree.Element {
-	return canonicalPrepInner(el, make(map[string]string), strip, comments)
+	// Copy the whole tree once, then transform the copy in place.
+	el = el.Copy()
+	canonicalPrepInner(el, make(map[string]string), strip, comments)
+	return el
 }
 
-func canonicalPrepInner(el *etree.Element, seenSoFar map[string]string, strip bool, comments bool) *etree.Element {
-	_seenSoFar := make(map[string]string)
-	maps.Copy(_seenSoFar, seenSoFar)
+// canonicalPrepInner transforms el in place. seenSoFar holds the namespace
+// declarations emitted by el's ancestors. It is shared by the entire traversal,
+// so any changes made for el are undone before returning.
+func canonicalPrepInner(el *etree.Element, seenSoFar map[string]string, strip bool, comments bool) {
+	type shadowed struct {
+		key, uri string
+		seen     bool
+	}
+	var undo []shadowed
 
-	ne := el.Copy()
-	sort.Sort(etreeutils.SortedAttrs(ne.Attr))
+	declare := func(key, uri string) {
+		previous, seen := seenSoFar[key]
+		undo = append(undo, shadowed{key: key, uri: previous, seen: seen})
+		seenSoFar[key] = uri
+	}
+
+	etreeutils.SortAttrs(el.Attr)
 	n := 0
-	for _, attr := range ne.Attr {
+	for _, attr := range el.Attr {
 		if attr.Space != nsSpace && !(attr.Space == "" && attr.Key == nsSpace) {
-			ne.Attr[n] = attr
+			el.Attr[n] = attr
 			n++
 			continue
 		}
 
 		if attr.Space == nsSpace {
 			key := attr.Space + ":" + attr.Key
-			if uri, seen := _seenSoFar[key]; !seen || attr.Value != uri {
-				ne.Attr[n] = attr
+			if uri, seen := seenSoFar[key]; !seen || attr.Value != uri {
+				el.Attr[n] = attr
 				n++
-				_seenSoFar[key] = attr.Value
+				declare(key, attr.Value)
 			}
 		} else {
-			if uri, seen := _seenSoFar[nsSpace]; (!seen && attr.Value != "") || attr.Value != uri {
-				ne.Attr[n] = attr
+			if uri, seen := seenSoFar[nsSpace]; (!seen && attr.Value != "") || attr.Value != uri {
+				el.Attr[n] = attr
 				n++
-				_seenSoFar[nsSpace] = attr.Value
+				declare(nsSpace, attr.Value)
 			}
 		}
 	}
-	ne.Attr = ne.Attr[:n]
+	el.Attr = el.Attr[:n]
 
 	if !comments {
-		c := 0
-		for c < len(ne.Child) {
-			if _, ok := ne.Child[c].(*etree.Comment); ok {
-				ne.RemoveChildAt(c)
-			} else {
-				c++
-			}
-		}
+		etreeutils.RemoveComments(el)
 	}
 
-	for i, token := range ne.Child {
-		childElement, ok := token.(*etree.Element)
-		if ok {
-			ne.Child[i] = canonicalPrepInner(childElement, _seenSoFar, strip, comments)
-		}
+	for _, child := range el.ChildElements() {
+		canonicalPrepInner(child, seenSoFar, strip, comments)
 	}
 
-	return ne
+	for i := len(undo) - 1; i >= 0; i-- {
+		if undo[i].seen {
+			seenSoFar[undo[i].key] = undo[i].uri
+		} else {
+			delete(seenSoFar, undo[i].key)
+		}
+	}
 }
 
 func canonicalSerialize(el *etree.Element) ([]byte, error) {
@@ -256,15 +263,30 @@ func getParentNamespaceAndXmlAttributes(el *etree.Element) (map[string]string, m
 	return namespaceMap, xmlMap
 }
 
+// enhanceNamespaceAttributes adds namespace declarations and xml: attributes
+// inherited from el's ancestors. Anything el specifies itself takes precedence.
 func enhanceNamespaceAttributes(el *etree.Element, parentNamespaces map[string]string, parentXmlAttributes map[string]string) {
-	for prefix, uri := range parentNamespaces {
-		if prefix == "xmlns" {
-			el.CreateAttr("xmlns", uri)
-		} else {
-			el.CreateAttr("xmlns:"+prefix, uri)
+	type name struct{ space, key string }
+
+	own := make(map[name]struct{}, len(el.Attr))
+	for _, attr := range el.Attr {
+		own[name{attr.Space, attr.Key}] = struct{}{}
+	}
+
+	inherit := func(space, key, value string) {
+		if _, ok := own[name{space, key}]; !ok {
+			el.Attr = append(el.Attr, etree.Attr{Space: space, Key: key, Value: value})
 		}
 	}
-	for attr, value := range parentXmlAttributes {
-		el.CreateAttr("xml:"+attr, value)
+
+	for prefix, uri := range parentNamespaces {
+		if prefix == nsSpace {
+			inherit("", nsSpace, uri)
+		} else {
+			inherit(nsSpace, prefix, uri)
+		}
+	}
+	for key, value := range parentXmlAttributes {
+		inherit("xml", key, value)
 	}
 }

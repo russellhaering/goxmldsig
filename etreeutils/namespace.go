@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"sort"
+	"slices"
 
 	"github.com/beevik/etree"
 )
@@ -18,15 +18,31 @@ const (
 	XMLNSNamespace = "http://www.w3.org/2000/xmlns/"
 )
 
+// maxInScopeNamespaces bounds the number of distinct namespace prefixes that may
+// be in scope at any element. Scopes are copied for each element that declares a
+// namespace, so without a bound the cost of a traversal is proportional to
+// (elements x declarations in scope), both of which an attacker controls.
+const maxInScopeNamespaces = 256
+
+// maxNamespaceDeclarationSize bounds the combined length in bytes of the prefix
+// and URI of a namespace declaration. Detaching or canonicalizing elements can
+// repeat a single declaration many times.
+const maxNamespaceDeclarationSize = 2048
+
 func NewDefaultNSContext() NSContext {
-	defaultLimit := 1000
+	// Visiting and detaching elements are charged to separate budgets. Callers
+	// routinely detach an element and then continue traversing into it, and
+	// charging both to one budget would halve the size of usable documents.
+	traversalLimit := 1000
+	detachLimit := 1000
 	return NSContext{
 		prefixes: map[string]string{
 			defaultPrefix: XMLNamespace,
 			xmlPrefix:     XMLNamespace,
 			xmlnsPrefix:   XMLNSNamespace,
 		},
-		limit: &defaultLimit,
+		limit:       &traversalLimit,
+		detachLimit: &detachLimit,
 	}
 }
 
@@ -37,6 +53,7 @@ var (
 	ErrInvalidDefaultNamespace = errors.New("invalid default namespace declaration")
 	ErrTraversalHalted         = errors.New("traversal halted")
 	ErrTraversalLimit          = errors.New("traversal limit reached")
+	ErrNamespaceLimit          = errors.New("namespace declaration limit exceeded")
 )
 
 type ErrUndeclaredNSPrefix struct {
@@ -48,8 +65,15 @@ func (e ErrUndeclaredNSPrefix) Error() string {
 }
 
 type NSContext struct {
+	// prefixes may be shared with other contexts, and must be copied before
+	// being modified.
 	prefixes map[string]string
-	limit    *int
+
+	// limit is the number of elements that may still be visited, and
+	// detachLimit the number that may still be copied by NSDetatch. Both are
+	// shared by every context derived from the same root.
+	limit       *int
+	detachLimit *int
 }
 
 // CheckLimit checks the traversal limit before calling the handler function
@@ -62,14 +86,17 @@ func (ctx NSContext) CheckLimit() error {
 	return nil
 }
 
+// checkSubtreeLimit charges every element in the subtree rooted at el to the
+// detach budget.
 func (ctx NSContext) checkSubtreeLimit(el *etree.Element) error {
-	if ctx.limit == nil {
+	if ctx.detachLimit == nil {
 		return nil
 	}
 
-	if err := ctx.CheckLimit(); err != nil {
-		return err
+	if *ctx.detachLimit <= 0 {
+		return ErrTraversalLimit
 	}
+	*ctx.detachLimit--
 
 	for _, child := range el.ChildElements() {
 		if err := ctx.checkSubtreeLimit(child); err != nil {
@@ -84,7 +111,7 @@ func (ctx NSContext) Copy() NSContext {
 	prefixes := make(map[string]string, len(ctx.prefixes)+4)
 	maps.Copy(prefixes, ctx.prefixes)
 
-	return NSContext{prefixes: prefixes, limit: ctx.limit}
+	return NSContext{prefixes: prefixes, limit: ctx.limit, detachLimit: ctx.detachLimit}
 }
 
 func (ctx NSContext) declare(prefix, namespace string) etree.Attr {
@@ -106,12 +133,28 @@ func (ctx NSContext) declare(prefix, namespace string) etree.Attr {
 	}
 }
 
+// isNSDeclaration returns true if the attribute declares a namespace.
+func isNSDeclaration(attr etree.Attr) bool {
+	return attr.Space == xmlnsPrefix || (attr.Space == defaultPrefix && attr.Key == xmlnsPrefix)
+}
+
+// SubContext returns the context in effect inside of el, given that ctx is the
+// context surrounding it.
 func (ctx NSContext) SubContext(el *etree.Element) (NSContext, error) {
+	// An element which declares nothing can share its parent's prefixes.
+	if !slices.ContainsFunc(el.Attr, isNSDeclaration) {
+		return ctx, nil
+	}
+
 	// The subcontext should inherit existing declared prefixes
 	newCtx := ctx.Copy()
 
 	// Merge new namespace declarations on top of existing ones.
 	for _, attr := range el.Attr {
+		if isNSDeclaration(attr) && len(attr.Key)+len(attr.Value) > maxNamespaceDeclarationSize {
+			return ctx, ErrNamespaceLimit
+		}
+
 		if attr.Space == xmlnsPrefix {
 			// This attribute is a namespace declaration of the form "xmlns:<prefix>"
 
@@ -135,6 +178,10 @@ func (ctx NSContext) SubContext(el *etree.Element) (NSContext, error) {
 			}
 
 			newCtx.declare(defaultPrefix, attr.Value)
+		}
+
+		if len(newCtx.prefixes) > maxInScopeNamespaces {
+			return ctx, ErrNamespaceLimit
 		}
 	}
 
@@ -252,7 +299,7 @@ func NSDetatch(ctx NSContext, el *etree.Element) (*etree.Element, error) {
 		}
 	}
 
-	sort.Sort(SortedAttrs(attrs))
+	SortAttrs(attrs)
 
 	el.Attr = attrs
 
