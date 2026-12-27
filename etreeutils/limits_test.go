@@ -37,8 +37,35 @@ func TestNamespaceLimits(t *testing.T) {
 
 	require.ErrorIs(t, visit(`<r`+repeat(300, ` xmlns:p%="u"`)+`/>`), ErrNamespaceLimit)
 	require.ErrorIs(t, visit(repeat(300, `<a xmlns:p%="u">`)+strings.Repeat(`</a>`, 300)), ErrNamespaceLimit)
-	require.ErrorIs(t, visit(`<r xmlns:p="`+strings.Repeat("u", 4096)+`"/>`), ErrNamespaceLimit)
-	require.ErrorIs(t, visit(`<r xmlns="`+strings.Repeat("u", 4096)+`"/>`), ErrNamespaceLimit)
+	require.ErrorIs(t, visit(`<r xmlns:p="`+strings.Repeat("u", 20000)+`"/>`), ErrNamespaceLimit)
+	require.ErrorIs(t, visit(`<r xmlns="`+strings.Repeat("u", 20000)+`"/>`), ErrNamespaceLimit)
+
+	// The limit on size applies to everything in scope, however it is divided
+	// between declarations and elements.
+	uri := strings.Repeat("u", 1000)
+	require.NoError(t, visit(`<r`+repeat(10, ` xmlns:p%="`+uri+`"`)+`><c/></r>`))
+	require.ErrorIs(t, visit(`<r`+repeat(20, ` xmlns:p%="`+uri+`"`)+`><c/></r>`), ErrNamespaceLimit)
+	require.ErrorIs(t, visit(repeat(20, `<a xmlns:p%="`+uri+`">`)+strings.Repeat(`</a>`, 20)), ErrNamespaceLimit)
+	require.NoError(t, visit(repeat(20, `<a xmlns:p="`+uri+`%">`)+strings.Repeat(`</a>`, 20)))
+}
+
+// Exclusive canonicalization repeats a namespace declaration for each sibling
+// that uses it, so its output must be bounded separately from its input.
+func TestExcC14nNamespaceBudget(t *testing.T) {
+	transform := func(xml string) error {
+		return TransformExcC14n(parse(t, xml), "", false)
+	}
+
+	// Typical of a large SAML attribute statement
+	require.NoError(t, transform(`<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:vendor="https://schemas.example.com/2026/identity/claims">`+
+		strings.Repeat(`<vendor:v xsi:type="string"/>`, 20000)+`</r>`))
+
+	uri := strings.Repeat("u", 1000)
+	require.NoError(t, transform(`<r xmlns:p="`+uri+`">`+strings.Repeat(`<p:x/>`, 10)+`</r>`))
+	require.ErrorIs(t, transform(`<r xmlns:p="`+uri+`">`+strings.Repeat(`<p:x/>`, 2000)+`</r>`), ErrNamespaceLimit)
+
+	// A declaration which is inherited isn't repeated
+	require.NoError(t, transform(`<p:r xmlns:p="`+uri+`">`+strings.Repeat(`<p:x/>`, 2000)+`</p:r>`))
 }
 
 func TestSubContextDoesNotModifyParent(t *testing.T) {

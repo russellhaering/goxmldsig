@@ -24,10 +24,11 @@ const (
 // (elements x declarations in scope), both of which an attacker controls.
 const maxInScopeNamespaces = 256
 
-// maxNamespaceDeclarationSize bounds the combined length in bytes of the prefix
-// and URI of a namespace declaration. Detaching or canonicalizing elements can
-// repeat a single declaration many times.
-const maxNamespaceDeclarationSize = 2048
+// maxInScopeNamespaceSize bounds the combined length in bytes of the prefixes
+// and URIs of the namespaces in scope at any element. Detaching an element
+// declares everything in scope on the copy, and callers serialize those copies,
+// so the cost of handling an element is proportional to this size.
+const maxInScopeNamespaceSize = 16 * 1024
 
 func NewDefaultNSContext() NSContext {
 	// Visiting and detaching elements are charged to separate budgets. Callers
@@ -151,10 +152,6 @@ func (ctx NSContext) SubContext(el *etree.Element) (NSContext, error) {
 
 	// Merge new namespace declarations on top of existing ones.
 	for _, attr := range el.Attr {
-		if isNSDeclaration(attr) && len(attr.Key)+len(attr.Value) > maxNamespaceDeclarationSize {
-			return ctx, ErrNamespaceLimit
-		}
-
 		if attr.Space == xmlnsPrefix {
 			// This attribute is a namespace declaration of the form "xmlns:<prefix>"
 
@@ -183,6 +180,14 @@ func (ctx NSContext) SubContext(el *etree.Element) (NSContext, error) {
 		if len(newCtx.prefixes) > maxInScopeNamespaces {
 			return ctx, ErrNamespaceLimit
 		}
+	}
+
+	size := 0
+	for prefix, namespace := range newCtx.prefixes {
+		size += len(prefix) + len(namespace)
+	}
+	if size > maxInScopeNamespaceSize {
+		return ctx, ErrNamespaceLimit
 	}
 
 	return newCtx, nil

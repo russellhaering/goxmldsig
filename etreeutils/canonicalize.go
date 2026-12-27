@@ -35,6 +35,15 @@ func RemoveComments(el *etree.Element) {
 	}
 }
 
+// excC14nNamespaceAllowance is the number of bytes of namespace declarations
+// that exclusive canonicalization may add for each element it visits, on average.
+//
+// A declaration is repeated on every element that uses it, unless an ancestor
+// has already made it. Siblings can't share one, so without a bound the
+// canonical form of a document can be thousands of times larger than the
+// document.
+const excC14nNamespaceAllowance = 512
+
 // TransformExcC14n transforms the passed element into xml-exc-c14n form.
 func TransformExcC14n(el *etree.Element, inclusiveNamespacesPrefixList string, comments bool) error {
 	prefixes := strings.Fields(inclusiveNamespacesPrefixList)
@@ -44,8 +53,11 @@ func TransformExcC14n(el *etree.Element, inclusiveNamespacesPrefixList string, c
 		prefixSet[prefix] = struct{}{}
 	}
 
+	// The root may declare everything that is in scope.
+	budget := maxInScopeNamespaceSize
+
 	ctx := NewDefaultNSContext()
-	err := transformExcC14n(ctx, ctx, el, prefixSet, comments)
+	err := transformExcC14n(ctx, ctx, el, prefixSet, comments, &budget)
 	if err != nil {
 		return err
 	}
@@ -53,7 +65,12 @@ func TransformExcC14n(el *etree.Element, inclusiveNamespacesPrefixList string, c
 	return nil
 }
 
-func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNamespaces map[string]struct{}, comments bool) error {
+// transformExcC14n transforms el in place. budget is the number of bytes of
+// namespace declarations that may still be added, and is shared by the entire
+// traversal.
+func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNamespaces map[string]struct{}, comments bool, budget *int) error {
+	*budget += excC14nNamespaceAllowance
+
 	scope, err := ctx.SubContext(el)
 	if err != nil {
 		return err
@@ -111,6 +128,11 @@ func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNames
 			return err
 		}
 
+		*budget -= len(prefix) + len(namespace)
+		if *budget < 0 {
+			return ErrNamespaceLimit
+		}
+
 		if !copied {
 			declared = declared.Copy()
 			copied = true
@@ -127,7 +149,7 @@ func transformExcC14n(ctx, declared NSContext, el *etree.Element, inclusiveNames
 
 	// Transform child elements
 	for _, child := range el.ChildElements() {
-		err := transformExcC14n(scope, declared, child, inclusiveNamespaces, comments)
+		err := transformExcC14n(scope, declared, child, inclusiveNamespaces, comments, budget)
 		if err != nil {
 			return err
 		}
