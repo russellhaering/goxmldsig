@@ -400,25 +400,6 @@ func validateShape(signatureEl *etree.Element) error {
 	return nil
 }
 
-// maxSignedInfoNamespaceSize bounds the total size in bytes of the namespace
-// declarations in a canonicalized SignedInfo. Exclusive canonicalization repeats
-// a declaration for each sibling that uses it, so the canonical form can be far
-// larger than the input, and is produced before the signature is verified.
-const maxSignedInfoNamespaceSize = 64 * 1024
-
-func namespaceDeclarationSize(el *etree.Element) int {
-	size := 0
-	for _, attr := range el.Attr {
-		if attr.Space == nsSpace || (attr.Space == "" && attr.Key == nsSpace) {
-			size += len(attr.Key) + len(attr.Value)
-		}
-	}
-	for _, child := range el.ChildElements() {
-		size += namespaceDeclarationSize(child)
-	}
-	return size
-}
-
 // findSignature searches for a Signature element referencing the passed root element.
 func (ctx *ValidationContext) findSignature(root *etree.Element) (*types.Signature, error) {
 	idAttrEl := root.SelectAttr(ctx.IdAttribute)
@@ -461,10 +442,6 @@ func (ctx *ValidationContext) findSignature(root *etree.Element) (*types.Signatu
 					err := etreeutils.TransformExcC14n(detachedSignedInfo, "", alg == CanonicalXML10ExclusiveWithCommentsAlgorithmId)
 					if err != nil {
 						return err
-					}
-
-					if namespaceDeclarationSize(detachedSignedInfo) > maxSignedInfoNamespaceSize {
-						return errors.New("SignedInfo contains too many namespace declarations")
 					}
 
 					// NOTE: TransformExcC14n transforms the element in-place,

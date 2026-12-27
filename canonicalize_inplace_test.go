@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/beevik/etree"
+	"github.com/russellhaering/goxmldsig/etreeutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,6 +55,33 @@ func TestCanonicalPrepAllocationIsLinearInDepth(t *testing.T) {
 	require.Less(t, allocs(800), 6*allocs(200))
 }
 
+// Each of these signatures references another element, so all of them have to be
+// examined. That must not cost much, whatever is in scope.
+func TestDecoySignaturesAreCheap(t *testing.T) {
+	var decls strings.Builder
+	for i := 0; i < 15; i++ {
+		decls.WriteString(` xmlns:n` + string(rune('a'+i)) + `="` + strings.Repeat("u", 1000) + `"`)
+	}
+
+	doc := etree.NewDocument()
+	require.NoError(t, doc.ReadFromString(`<R xmlns:ds="`+Namespace+`" ID="r"`+decls.String()+`>`+
+		strings.Repeat(`<ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="`+string(CanonicalXML10ExclusiveAlgorithmId)+`"/>`+
+			`<ds:Reference URI="#other"/></ds:SignedInfo><ds:SignatureValue/></ds:Signature>`, 100)+`</R>`))
+	root := doc.Root()
+	ctx := NewDefaultValidationContext(&MemoryX509CertificateStore{})
+
+	var err error
+	allocated := testing.AllocsPerRun(1, func() { _, err = ctx.Validate(root) })
+	require.ErrorIs(t, err, ErrMissingSignature)
+	require.Less(t, allocated, 200000.0)
+
+	// More than this in scope is refused outright
+	over := etree.NewDocument()
+	require.NoError(t, over.ReadFromString(`<R xmlns:ds="`+Namespace+`" ID="r"`+decls.String()+` xmlns:z="`+strings.Repeat("u", 2000)+`"/>`))
+	_, err = ctx.Validate(over.Root())
+	require.ErrorIs(t, err, etreeutils.ErrNamespaceLimit)
+}
+
 func TestSignedInfoNamespaceSizeLimit(t *testing.T) {
 	doc := etree.NewDocument()
 	require.NoError(t, doc.ReadFromString(`<R xmlns:a="`+strings.Repeat("u", 2000)+`" ID="r">`+
@@ -62,5 +90,5 @@ func TestSignedInfoNamespaceSizeLimit(t *testing.T) {
 		`</ds:SignedInfo><ds:SignatureValue/></ds:Signature></R>`))
 
 	_, err := NewDefaultValidationContext(&MemoryX509CertificateStore{}).Validate(doc.Root())
-	require.ErrorContains(t, err, "too many namespace declarations")
+	require.ErrorIs(t, err, etreeutils.ErrNamespaceLimit)
 }
