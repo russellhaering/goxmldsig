@@ -400,6 +400,24 @@ func validateShape(signatureEl *etree.Element) error {
 	return nil
 }
 
+// inclusiveNamespacesPrefixList returns the PrefixList of the InclusiveNamespaces
+// parameter of a CanonicalizationMethod, or an empty string if there is none.
+// ctx is the context surrounding signedInfo.
+func inclusiveNamespacesPrefixList(ctx etreeutils.NSContext, signedInfo, c14NMethod *etree.Element) (string, error) {
+	ctx, err := ctx.SubContext(signedInfo)
+	if err != nil {
+		return "", err
+	}
+
+	// The WithComments variant also takes its parameter from this namespace.
+	el, err := etreeutils.NSFindOneChildCtx(ctx, c14NMethod, CanonicalXML10ExclusiveAlgorithmId.String(), InclusiveNamespacesTag)
+	if err != nil || el == nil {
+		return "", err
+	}
+
+	return el.SelectAttrValue(PrefixListAttr, ""), nil
+}
+
 // findSignature searches for a Signature element referencing the passed root element.
 func (ctx *ValidationContext) findSignature(root *etree.Element) (*types.Signature, error) {
 	idAttrEl := root.SelectAttr(ctx.IdAttribute)
@@ -439,7 +457,12 @@ func (ctx *ValidationContext) findSignature(root *etree.Element) (*types.Signatu
 
 				switch alg := AlgorithmID(c14NAlgorithm); alg {
 				case CanonicalXML10ExclusiveAlgorithmId, CanonicalXML10ExclusiveWithCommentsAlgorithmId:
-					err := etreeutils.TransformExcC14n(detachedSignedInfo, "", alg == CanonicalXML10ExclusiveWithCommentsAlgorithmId)
+					prefixList, err := inclusiveNamespacesPrefixList(ctx, detachedSignedInfo, c14NMethod)
+					if err != nil {
+						return err
+					}
+
+					err = etreeutils.TransformExcC14n(detachedSignedInfo, prefixList, alg == CanonicalXML10ExclusiveWithCommentsAlgorithmId)
 					if err != nil {
 						return err
 					}
